@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>GPU Monitor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Edge's app window takes its title bar icon from these. Edge never retries an icon address
+     that failed once until it restarts, so raise ?v= whenever the icon or its serving changes. -->
+<link rel="icon" href="/gpumon.ico?v=2" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/icon-256.png?v=2" type="image/png" sizes="256x256">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --line: #e3e6ea; --text: #1d2228; --muted: #6b7480;
+    --util: #2f6fde; --mem: #d9822b; --grid: #eef0f3; --bad: #c43d3d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15181c; --panel: #1d2126; --line: #2c3239; --text: #e4e7eb; --muted: #8a939e;
+      --util: #5b93f5; --mem: #f0a04b; --grid: #262b31; --bad: #ef6b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel);
+           position: sticky; top: 0; z-index: 1; }
+  header h1 { font-size: 14px; font-weight: 600; margin: 0; }
+  #status { color: var(--muted); }
+  #status.bad { color: var(--bad); }
+  .spacer { flex: 1; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; background: none; color: var(--muted); padding: 4px 10px; cursor: pointer; font: inherit; }
+  .seg button.on { background: var(--grid); color: var(--text); }
+  #stop { border: 1px solid var(--line); background: none; color: var(--text); border-radius: 6px;
+          padding: 4px 12px; cursor: pointer; font: inherit; }
+  #stop:hover { border-color: var(--bad); color: var(--bad); }
+  main { padding: 16px; display: grid; gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .card h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .card h2 .sub { color: var(--muted); font-weight: 400; margin-left: 8px; font-size: 12px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 8px 0 10px; }
+  .stat .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  .stat .v { font-size: 18px; font-variant-numeric: tabular-nums; }
+  .stat .v small { font-size: 12px; color: var(--muted); }
+  .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+  canvas { width: 100%; height: 150px; display: block; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; table-layout: fixed; }
+  th, td { text-align: left; padding: 5px 8px; border-top: 1px solid var(--line); white-space: nowrap;
+           overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.num, th.num { text-align: right; }
+  tr:hover td { white-space: normal; word-break: break-all; }
+  tr:hover { background: var(--grid); }
+  .full, tr:hover .short { display: none; }
+  tr:hover .full { display: inline; }
+  .empty { color: var(--muted); padding: 6px 8px 0; }
+  .dim { color: var(--muted); }
+  .card h3 { margin: 14px 0 0; font-size: 12px; font-weight: 600; color: var(--muted);
+             text-transform: uppercase; letter-spacing: .04em; }
+  .card h3 + div table { margin-top: 4px; }
+  .list { resize: vertical; overflow-y: auto; min-height: 60px; border-bottom: 1px solid var(--line); }
+  .list thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  #ended { display: none; position: fixed; inset: 0; background: var(--bg); z-index: 2;
+           align-items: center; justify-content: center; flex-direction: column; gap: 6px; }
+  #ended.show { display: flex; }
+  #ended b { font-size: 15px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>GPU Monitor</h1>
+  <span id="status">connecting…</span>
+  <span class="spacer"></span>
+  <span class="seg" id="win">
+    <button data-s="60">1 min</button><button data-s="300" class="on">5 min</button><button data-s="600">10 min</button>
+  </span>
+  <button id="stop" title="Stop the monitor (closing this window also stops it)">Stop</button>
+</header>
+<main id="main"></main>
+<div id="ended"><b>GPU Monitor stopped</b><span>You can close this window.</span></div>
+
+<script>
+// History per card is kept here and topped up with only the new samples each poll
+// (?since=), so a poll stays small. The poll doubles as the server's heartbeat: when
+// this window closes the polls stop and the server exits on its own.
+const hist = {};            // index -> [[t, util, memUsed], ...]
+const pageId = Math.random().toString(36).slice(2);  // lets the server count open windows
+let last = 0, windowSec = 300, fails = 0, ended = false;
+const main = document.getElementById('main');
+const statusEl = document.getElementById('status');
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+document.getElementById('win').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  windowSec = +b.dataset.s;
+  document.querySelectorAll('#win button').forEach(x => x.classList.toggle('on', x === b));
+  render(lastState);
+});
+document.getElementById('stop').addEventListener('click', async () => {
+  try { await fetch('/api/stop', { method: 'POST' }); } catch (_) {}
+  end();
+});
+function end() { ended = true; document.getElementById('ended').classList.add('show'); }
+
+let lastState = null;
+async function poll() {
+  if (ended) return;
+  try {
+    const r = await fetch('/api/state?id=' + pageId + '&since=' + last, { cache: 'no-store' });
+    const s = await r.json();
+    fails = 0;
+    for (const c of s.cards) {
+      const h = hist[c.index] || (hist[c.index] = []);
+      h.push(...c.history);
+      const cut = s.now - 600;
+      while (h.length && h[0][0] < cut) h.shift();
+      if (h.length) last = Math.max(last, h[h.length - 1][0]);
+    }
+    lastState = s;
+    statusEl.textContent = 'live · ' + s.procs.length + ' GPU program' + (s.procs.length === 1 ? '' : 's') + ' in WSL';
+    statusEl.classList.remove('bad');
+    render(s);
+  } catch (_) {
+    if (++fails >= 3) { end(); return; }     // server gone (stopped elsewhere)
+    statusEl.textContent = 'reconnecting…'; statusEl.classList.add('bad');
+  }
+  setTimeout(poll, 1000);
+}
+
+// ---- formatting ----------------------------------------------------------
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const f0 = v => v == null ? '–' : Math.round(v);
+const gib = mb => mb == null ? '–' : (mb / 1024).toFixed(1);
+function since(t, now) {
+  let s = Math.max(0, Math.round(now - t));
+  const d = Math.floor(s / 86400); s %= 86400;
+  const h = Math.floor(s / 3600); s %= 3600;
+  const m = Math.floor(s / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : m ? `${m}m` : `${s}s`;
+}
+// Long paths make every row look the same; show file names and keep the full line in the tooltip.
+const shortCmd = cmd => cmd.split(' ').map(t => t.includes('/') ? t.slice(t.lastIndexOf('/') + 1) || t : t).join(' ');
+
+// ---- rendering -----------------------------------------------------------
+function procTable(list, now) {
+  if (!list.length) return '<div class="empty">No WSL programs on this card.</div>';
+  const rows = list.sort((a, b) => a.started - b.started).map(p => `
+    <tr>
+      <td>${p.pid}</td><td><span class="short">${esc(shortCmd(p.cmd))}</span><span class="full">${esc(p.cmd)}</span></td>
+      <td class="num">${p.cpu == null ? '–' : p.cpu.toFixed(0) + '%'}</td>
+      <td class="num">${(p.rss_mb / 1024).toFixed(1)} GB</td>
+      <td class="num">${since(p.started, now)}</td>
+    </tr>`).join('');
+  return `<table>
+    <colgroup><col style="width:70px"><col><col style="width:64px"><col style="width:80px"><col style="width:84px"></colgroup>
+    <thead><tr><th>PID</th><th>Program</th><th class="num">CPU</th><th class="num">RAM</th><th class="num">Running</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+// Sections are built once and then updated in place. A process table under the mouse is
+// left alone, so a hovered row stays expanded (full command line) and text can be selected.
+function section(key, headHtml, boxes) {
+  let el = main.querySelector(`section[data-k="${key}"]`);
+  if (!el) {
+    el = document.createElement('section');
+    el.className = 'card'; el.dataset.k = key;
+    el.innerHTML = headHtml + boxes;
+    main.insertBefore(el, document.getElementById('foot'));
+  }
+  return el;
+}
+function setBox(el, sel, html) {
+  const box = el.querySelector(sel);
+  if (!box.matches(':hover') && box.innerHTML !== html) box.innerHTML = html;
+}
+
+// Both process lists (WSL programs, Windows apps) sit in a scrolling box (.list) the user can
+// resize by its bottom-right corner (CSS resize). A box shows DEFAULT_ROWS rows until the
+// user drags it; that height is then kept in localStorage under the box's key. The box is not
+// redrawn while the mouse is over it (setBox), so scrolling and reading a row are not
+// interrupted by the refresh.
+const DEFAULT_ROWS = 3;
+
+function listBox(el, sel, key, html, count) {
+  const box = el.querySelector(sel);
+  setBox(el, sel, html);
+  const saved = localStorage.getItem(key);
+  if (box.style.height && box.style.height !== box.dataset.autoHeight && box.style.height !== saved) {
+    // A height we did not set is the user's (dragged corner): keep it from now on.
+    localStorage.setItem(key, box.style.height);
+  } else if (saved) {
+    box.style.height = saved;
+  } else {
+    // Header plus DEFAULT_ROWS rows, measured from the table (rows are one line high).
+    const th = box.querySelector('thead'), tr = box.querySelector('tbody tr:not(:hover)');
+    if (!th || !tr) { box.style.height = ''; return; }
+    const rows = Math.min(count, DEFAULT_ROWS);
+    const h = Math.ceil(th.getBoundingClientRect().height + rows * tr.getBoundingClientRect().height + 6) + 'px';
+    box.dataset.autoHeight = h;
+    if (box.style.height !== h) box.style.height = h;
+  }
+}
+
+// Windows apps on one card, largest VRAM first. vmwp is the WSL virtual machine: its row is
+// every WSL program on that card together, and Windows sees little of its compute use (it
+// shows as "3D", if at all), which is why WSL programs are listed separately above.
+function winTable(list) {
+  if (list == null) return '<div class="empty">Windows apps unavailable (the Windows collector is not reporting).</div>';
+  if (!list.length) return '<div class="empty">No Windows apps on this card.</div>';
+  const sorted = [...list].sort((a, b) => b.mem_mb - a.mem_mb || b.util - a.util);
+  const mb = v => v >= 1024 ? (v / 1024).toFixed(1) + ' GB' : Math.round(v) + ' MB';
+  const label = p => p.name === 'vmwp' ? 'WSL virtual machine (all WSL programs)' : (p.desc || p.name);
+  const rows = sorted.map(p => `
+    <tr>
+      <td>${p.pid}</td><td><span class="short">${esc(label(p))}</span><span class="full">${esc(label(p))} · ${esc(p.name)}.exe</span></td>
+      <td class="num">${mb(p.mem_mb)}</td>
+      <td class="num">${p.util >= 0.5 ? Math.round(p.util) + '%' : '–'}</td>
+      <td>${p.util >= 0.5 ? esc(p.engine) : ''}</td>
+    </tr>`).join('');
+  return `<table>
+    <colgroup><col style="width:70px"><col><col style="width:80px"><col style="width:64px"><col style="width:84px"></colgroup>
+    <thead><tr><th>PID</th><th>App (${sorted.length})</th><th class="num">VRAM</th><th class="num">Use</th><th>Engine</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function render(s) {
+  if (!s) return;
+  if (!document.getElementById('foot')) {
+    main.innerHTML = `<div class="note" id="foot">WSL programs are processes holding the GPU device; their card comes from CUDA_VISIBLE_DEVICES, and WSL does not report VRAM per program. Windows apps come from Windows' GPU counters (as in Task Manager), which see little of the compute work, so card use above comes from nvidia-smi. Hover a row to see all of it.</div>`;
+  }
+  for (const c of s.cards) {
+    const el = section('gpu' + c.index, `
+      <h2>GPU ${c.index} · ${esc(c.name)}<span class="sub">${esc(c.uuid)}</span></h2>
+      <div class="stats"></div>
+      <div class="legend"><span><i style="background:var(--util)"></i>Use %</span><span><i style="background:var(--mem)"></i>VRAM %</span></div>
+      <canvas></canvas>`,
+      '<h3>WSL programs</h3><div class="procs list"></div><h3>Windows apps</h3><div class="winprocs list"></div>');
+    el.querySelector('.stats').innerHTML = `
+      <div class="stat"><div class="k">Use</div><div class="v">${f0(c.util)}<small>%</small></div></div>
+      <div class="stat"><div class="k">VRAM</div><div class="v">${gib(c.mem_used)}<small> / ${gib(c.mem_total)} GB</small></div></div>
+      <div class="stat"><div class="k">Temp</div><div class="v">${f0(c.temp)}<small>°C</small></div></div>
+      <div class="stat"><div class="k">Power</div><div class="v">${f0(c.power)}<small> / ${f0(c.power_limit)} W</small></div></div>
+      <div class="stat"><div class="k">Fan</div><div class="v">${f0(c.fan)}<small>%</small></div></div>`;
+    draw(el.querySelector('canvas'), hist[c.index] || [], c.mem_total, s.now);
+    const wsl = s.procs.filter(p => p.gpus && p.gpus.includes(c.index));
+    const win = s.win && s.win.filter(p => p.gpu === c.index);
+    listBox(el, '.procs', 'gpumon.wslListHeight.' + c.index, procTable(wsl, s.now), wsl.length);
+    listBox(el, '.winprocs', 'gpumon.winListHeight.' + c.index, winTable(win), win ? win.length : 0);
+  }
+  const loose = s.procs.filter(p => !p.gpus || !p.gpus.length);
+  const le = main.querySelector('section[data-k="loose"]');
+  if (loose.length) {
+    const el = section('loose', `<h2>WSL programs not assigned to a card</h2>
+      <div class="note">These hold the GPU device without CUDA_VISIBLE_DEVICES naming a card, so they may use either one.</div>`,
+      '<div class="procs list"></div>');
+    listBox(el, '.procs', 'gpumon.wslListHeight.loose', procTable(loose, s.now), loose.length);
+  } else if (le) le.remove();
+}
+
+function draw(cv, h, total, now) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr);
+  const L = 34, R = 6, T = 6, B = 18, pw = W - L - R, ph = H - T - B;
+  const t0 = now - windowSec;
+  g.font = '11px Segoe UI, system-ui, sans-serif'; g.fillStyle = css('--muted');
+  g.strokeStyle = css('--grid'); g.lineWidth = 1;
+  for (const p of [0, 25, 50, 75, 100]) {
+    const y = T + ph - ph * p / 100;
+    g.beginPath(); g.moveTo(L, y + .5); g.lineTo(W - R, y + .5); g.stroke();
+    g.textAlign = 'right'; g.textBaseline = 'middle'; g.fillText(p + '%', L - 6, y);
+  }
+  g.textBaseline = 'top';
+  const step = windowSec / 5;
+  for (let k = 0; k <= 5; k++) {
+    const x = L + pw * k / 5;
+    g.textAlign = k === 0 ? 'left' : k === 5 ? 'right' : 'center';  // keep end labels inside
+    const ago = windowSec - k * step;
+    g.fillText(ago ? '-' + (ago >= 60 ? ago / 60 + 'm' : ago + 's') : 'now', x, T + ph + 4);
+  }
+  const line = (col, val) => {
+    g.strokeStyle = col; g.lineWidth = 1.6; g.lineJoin = 'round'; g.beginPath();
+    let on = false;
+    for (const pt of h) {
+      if (pt[0] < t0) continue;
+      const v = val(pt);
+      if (v == null) { on = false; continue; }
+      const x = L + pw * (pt[0] - t0) / windowSec, y = T + ph - ph * Math.min(100, v) / 100;
+      on ? g.lineTo(x, y) : g.moveTo(x, y); on = true;
+    }
+    g.stroke();
+  };
+  line(css('--mem'), pt => pt[2] == null || !total ? null : 100 * pt[2] / total);
+  line(css('--util'), pt => pt[1]);
+}
+
+window.addEventListener('resize', () => render(lastState));
+
+// Window bounds are saved on the server so the launcher can reopen the window where it was.
+// There is no "moved" event, so the bounds are checked once a second. Skipped while hidden
+// or minimized (Windows parks minimized windows near -32000) and while maximized. Only the
+// launcher's app window (?app) saves, not the page opened in a browser tab.
+let savedBounds = '';
+const isAppWindow = new URLSearchParams(location.search).has('app');
+setInterval(() => {
+  if (!isAppWindow || ended || document.hidden || screenX < -30000 || outerWidth < 400 || outerHeight < 300) return;
+  if (outerWidth >= screen.availWidth && outerHeight >= screen.availHeight) return;
+  const b = JSON.stringify({ x: screenX, y: screenY, w: outerWidth, h: outerHeight });
+  if (b === savedBounds) return;
+  savedBounds = b;
+  fetch('/api/window', { method: 'POST', body: b }).catch(() => {});
+}, 1000);
+// Tells the server the window is closing, so it stops within seconds. A reload sends this
+// too and then polls again, which keeps the server running.
+window.addEventListener('pagehide', () => { if (!ended) navigator.sendBeacon('/api/bye?id=' + pageId); });
+poll();
+</script>
+</body>
+</html>
