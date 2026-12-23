@@ -84,3 +84,7 @@ The server listens only on `127.0.0.1` and refuses requests from other websites.
 | `taskbar.ps1` | Gives the window its own taskbar button and icon |
 | `make_shortcut.ps1` | Creates the shortcut |
 | `make_icon.py` | Redraws the icon (needs Pillow) |
+
+## License
+
+[MIT](LICENSE)
